@@ -4,6 +4,34 @@
 
 use ffi::IsoWeekOfYear;
 
+/// Added in this fork. A date from `fields`, all of which must be valid.
+///
+/// Since ICU4X 2.2 `Date::try_new` and `Date::try_new_iso` refuse years outside -9999..=9999, and
+/// this crate reports that as `OutOfRange`. SpiderMonkey passes years up to 300,000 either way and
+/// takes `OutOfRange` to mean that the day is too large: it tries again with day 1, without end.
+/// `Date::try_from_fields` accepts those years, as the constructors did in ICU4X 2.1, and a year
+/// that even it refuses is reported as `Unknown`, which SpiderMonkey turns into an exception.
+fn from_fields_wide<A: icu_calendar::AsCalendar>(
+    fields: icu_calendar::types::DateFields<'_>,
+    calendar: A,
+) -> Result<icu_calendar::Date<A>, crate::unstable::errors::ffi::CalendarError> {
+    use crate::unstable::errors::ffi::CalendarError;
+    use icu_calendar::error::DateFromFieldsError;
+    use icu_calendar::options::{DateFromFieldsOptions, Overflow};
+
+    let mut options = DateFromFieldsOptions::default();
+    options.overflow = Some(Overflow::Reject);
+    icu_calendar::Date::try_from_fields(fields, options, calendar).map_err(|e| match e {
+        DateFromFieldsError::InvalidDay { .. }
+        | DateFromFieldsError::InvalidOrdinalMonth { .. } => CalendarError::OutOfRange,
+        DateFromFieldsError::InvalidEra => CalendarError::UnknownEra,
+        DateFromFieldsError::MonthCodeInvalidSyntax
+        | DateFromFieldsError::MonthNotInCalendar
+        | DateFromFieldsError::MonthNotInYear => CalendarError::UnknownMonthCode,
+        _ => CalendarError::Unknown,
+    })
+}
+
 #[diplomat::bridge]
 #[diplomat::abi_rename = "icu4x_{0}_mv1"]
 pub mod ffi {
@@ -337,9 +365,13 @@ pub mod ffi {
             calendar: &Calendar,
         ) -> Result<Box<Date>, CalendarError> {
             let cal = calendar.0.clone();
-            Ok(Box::new(Date(
-                icu_calendar::Date::try_new_iso(iso_year, iso_month, iso_day)?.to_calendar(cal),
-            )))
+            // Changed in this fork: see `from_fields_wide`.
+            let mut fields = icu_calendar::types::DateFields::default();
+            fields.extended_year = Some(iso_year);
+            fields.ordinal_month = Some(iso_month);
+            fields.day = Some(iso_day);
+            let iso = super::from_fields_wide(fields, Iso)?;
+            Ok(Box::new(Date(iso.to_calendar(cal))))
         }
 
         /// Creates a new [`Date`] from the given fields, which are interpreted in the given calendar system.
@@ -376,20 +408,18 @@ pub mod ffi {
             day: u8,
             calendar: &Calendar,
         ) -> Result<Box<Date>, CalendarError> {
-            use icu_calendar::types::YearInput;
-            let input_year = if !era_code.is_empty() {
-                YearInput::EraYear(
-                    str::from_utf8(era_code).map_err(|_| CalendarError::UnknownEra)?,
-                    year,
-                )
+            // Changed in this fork: see `from_fields_wide`.
+            let mut fields = icu_calendar::types::DateFields::default();
+            if era_code.is_empty() {
+                fields.extended_year = Some(year);
             } else {
-                YearInput::Extended(year)
-            };
-            let month = icu_calendar::types::Month::try_from_utf8(month_code)?;
+                fields.era = Some(era_code);
+                fields.era_year = Some(year);
+            }
+            fields.month = Some(icu_calendar::types::Month::try_from_utf8(month_code)?);
+            fields.day = Some(day);
             let cal = calendar.0.clone();
-            Ok(Box::new(Date(icu_calendar::Date::try_new(
-                input_year, month, day, cal,
-            )?)))
+            Ok(Box::new(Date(super::from_fields_wide(fields, cal)?)))
         }
 
         /// Creates a new [`Date`] from the given Rata Die
